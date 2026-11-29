@@ -29,14 +29,30 @@ public class CoupangOrderApiClient implements CoupangOrderApiPort {
 
 	private static final String DOMAIN = "https://api-gateway.coupang.com";
 
+	/** 교환·반품 조회의 7일 구간 사이 대기(D-368 — 연속 호출이 429를 받았다). */
+	private static final long CLAIM_WINDOW_PAUSE_MILLIS = 300;
+	/** 교환·반품 조회의 429·5xx 재시도 대기 기준. n번째 재시도 전에 기준 × n만큼 쉰다. */
+	private static final long CLAIM_RETRY_BASE_MILLIS = 1000;
+	private static final int CLAIM_MAX_ATTEMPTS = 3;
+
+	private final long claimWindowPauseMillis;
+	private final long claimRetryBaseMillis;
+
 	@Autowired
 	public CoupangOrderApiClient(ObjectMapper objectMapper) {
 		this(objectMapper, DOMAIN);
 	}
 
 	CoupangOrderApiClient(ObjectMapper objectMapper, String domain) {
+		this(objectMapper, domain, CLAIM_WINDOW_PAUSE_MILLIS, CLAIM_RETRY_BASE_MILLIS);
+	}
+
+	CoupangOrderApiClient(ObjectMapper objectMapper, String domain,
+		long claimWindowPauseMillis, long claimRetryBaseMillis) {
 		this.objectMapper = objectMapper;
 		this.domain = domain;
+		this.claimWindowPauseMillis = claimWindowPauseMillis;
+		this.claimRetryBaseMillis = claimRetryBaseMillis;
 	}
 
 	public JsonNode fetchOrders(MarketCredential credential, String fromDate, String toDate, String status) {
@@ -140,6 +156,8 @@ public class CoupangOrderApiClient implements CoupangOrderApiPort {
 		List<JsonNode> all = new ArrayList<>();
 		LocalDate from = LocalDate.parse(fromDate);
 		LocalDate to = LocalDate.parse(toDate);
+		int windows = 0;
+		int failedWindows = 0;
 
 		for (String cancelType : List.of("RETURN", "CANCEL")) {
 			for (LocalDate windowStart = from; !windowStart.isAfter(to); windowStart = windowStart.plusDays(7)) {
@@ -150,6 +168,10 @@ public class CoupangOrderApiClient implements CoupangOrderApiPort {
 				String createdAtFrom = windowStart + "T00:00";
 				String createdAtTo = windowEnd + "T23:59";
 				String nextToken = "";
+				if (windows++ > 0) {
+					pauseBetweenClaimWindows("쿠팡 반품조회 중단됨");
+				}
+				boolean windowFailed = false;
 
 				while (true) {
 					String path = "/v2/providers/openapi/apis/api/v4/vendors/" + vendorId + "/returnRequests"
@@ -162,22 +184,15 @@ public class CoupangOrderApiClient implements CoupangOrderApiPort {
 						path += "&nextToken=" + nextToken;
 					}
 
-					String authorization = generateHmacSignature("GET", path, accessKey, secretKey);
-
 					try {
-						String response = restClient.get()
-							.uri(URI.create(domain + path))
-							.header(HttpHeaders.AUTHORIZATION, authorization)
-							.header("X-Requested-By", vendorId)
-							.accept(MediaType.APPLICATION_JSON)
-							.retrieve()
-							.body(String.class);
+						String response = getClaimPage(path, vendorId, accessKey, secretKey);
 
 						JsonNode root = objectMapper.readTree(response);
 						String code = root.path("code").asText();
 						if (!"200".equals(code) && !"SUCCESS".equalsIgnoreCase(code)) {
 							log.error("쿠팡 반품조회 오류[{}]: {} ({}~{})", cancelType,
 								root.path("message").asText(), createdAtFrom, createdAtTo);
+							windowFailed = true;
 							break;
 						}
 
@@ -198,12 +213,20 @@ public class CoupangOrderApiClient implements CoupangOrderApiPort {
 						throw new RuntimeException("쿠팡 반품조회 중단됨", e);
 					} catch (Exception e) {
 						log.error("쿠팡 반품조회 실패[{}]: {} ({}~{})", cancelType, e.getMessage(), createdAtFrom, createdAtTo);
+						windowFailed = true;
 						break;
 					}
+				}
+				if (windowFailed) {
+					failedWindows++;
 				}
 			}
 		}
 
+		if (failedWindows > 0) {
+			log.error("쿠팡 반품조회 불완전: 실패 구간 {}/{} ({}~{}) — 실패 구간의 반품·취소요청은 이번 결과에 없다",
+				failedWindows, windows, fromDate, toDate);
+		}
 		return objectMapper.valueToTree(all);
 	}
 
@@ -217,6 +240,9 @@ public class CoupangOrderApiClient implements CoupangOrderApiPort {
 		LocalDate from = LocalDate.parse(fromDate);
 		LocalDate to = LocalDate.parse(toDate);
 
+		int windows = 0;
+		int failedWindows = 0;
+
 		for (LocalDate windowStart = from; !windowStart.isAfter(to); windowStart = windowStart.plusDays(7)) {
 			LocalDate windowEnd = windowStart.plusDays(6);
 			if (windowEnd.isAfter(to)) {
@@ -225,6 +251,10 @@ public class CoupangOrderApiClient implements CoupangOrderApiPort {
 			String createdAtFrom = windowStart + "T00:00:00";
 			String createdAtTo = windowEnd + "T23:59:59";
 			String nextToken = "";
+			if (windows++ > 0) {
+				pauseBetweenClaimWindows("쿠팡 교환조회 중단됨");
+			}
+			boolean windowFailed = false;
 
 			while (true) {
 				String path = "/v2/providers/openapi/apis/api/v4/vendors/" + vendorId + "/exchangeRequests"
@@ -235,22 +265,15 @@ public class CoupangOrderApiClient implements CoupangOrderApiPort {
 					path += "&nextToken=" + nextToken;
 				}
 
-				String authorization = generateHmacSignature("GET", path, accessKey, secretKey);
-
 				try {
-					String response = restClient.get()
-						.uri(URI.create(domain + path))
-						.header(HttpHeaders.AUTHORIZATION, authorization)
-						.header("X-Requested-By", vendorId)
-						.accept(MediaType.APPLICATION_JSON)
-						.retrieve()
-						.body(String.class);
+					String response = getClaimPage(path, vendorId, accessKey, secretKey);
 
 					JsonNode root = objectMapper.readTree(response);
 					String code = root.path("code").asText();
 					if (!"200".equals(code) && !"SUCCESS".equalsIgnoreCase(code)) {
 						log.error("쿠팡 교환조회 오류: {} ({}~{})",
 							root.path("message").asText(), createdAtFrom, createdAtTo);
+						windowFailed = true;
 						break;
 					}
 
@@ -271,12 +294,57 @@ public class CoupangOrderApiClient implements CoupangOrderApiPort {
 					throw new RuntimeException("쿠팡 교환조회 중단됨", e);
 				} catch (Exception e) {
 					log.error("쿠팡 교환조회 실패: {} ({}~{})", e.getMessage(), createdAtFrom, createdAtTo);
+					windowFailed = true;
 					break;
 				}
 			}
+			if (windowFailed) {
+				failedWindows++;
+			}
 		}
 
+		if (failedWindows > 0) {
+			log.error("쿠팡 교환조회 불완전: 실패 구간 {}/{} ({}~{}) — 실패 구간의 교환요청은 이번 결과에 없다",
+				failedWindows, windows, fromDate, toDate);
+		}
 		return objectMapper.valueToTree(all);
+	}
+
+	/**
+	 * 교환·반품 조회 한 페이지. 429·5xx는 쿠팡 쪽 일시 실패라 같은 요청을 다시 보낸다(D-368).
+	 * 그 밖의 오류와 마지막 시도의 실패는 그대로 던진다.
+	 */
+	private String getClaimPage(String path, String vendorId, String accessKey, String secretKey)
+		throws InterruptedException {
+		for (int attempt = 1;; attempt++) {
+			try {
+				return restClient.get()
+					.uri(URI.create(domain + path))
+					.header(HttpHeaders.AUTHORIZATION, generateHmacSignature("GET", path, accessKey, secretKey))
+					.header("X-Requested-By", vendorId)
+					.accept(MediaType.APPLICATION_JSON)
+					.retrieve()
+					.body(String.class);
+			} catch (RestClientResponseException e) {
+				int status = e.getStatusCode().value();
+				if ((status != 429 && status < 500) || attempt >= CLAIM_MAX_ATTEMPTS) {
+					throw e;
+				}
+				long waitMillis = claimRetryBaseMillis * attempt;
+				log.warn("쿠팡 클레임조회 HTTP {} — {}ms 뒤 다시 시도 ({}/{})", status, waitMillis,
+					attempt + 1, CLAIM_MAX_ATTEMPTS);
+				Thread.sleep(waitMillis);
+			}
+		}
+	}
+
+	private void pauseBetweenClaimWindows(String interruptedMessage) {
+		try {
+			Thread.sleep(claimWindowPauseMillis);
+		} catch (InterruptedException e) {
+			Thread.currentThread().interrupt();
+			throw new RuntimeException(interruptedMessage, e);
+		}
 	}
 
 	@Override
