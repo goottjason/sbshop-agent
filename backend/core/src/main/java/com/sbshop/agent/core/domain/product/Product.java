@@ -4,6 +4,7 @@ import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 
 import com.sbshop.agent.core.domain.common.BaseEntity;
 import com.sbshop.agent.core.domain.product.dto.ProductCreateCommand;
@@ -165,7 +166,7 @@ public class Product extends BaseEntity {
 		BigDecimal cap = defaultIfNull(command.capacity(), BigDecimal.ONE);
 		MeasureUnit unit = defaultIfNull(command.measureUnit(), MeasureUnit.UNKNOWN);
 
-		String assembledName = assembleMarketName(safeBrand, safeBaseName, cap, unit, bundleQty);
+		String assembledName = composeMarketName(safeBrand, safeBaseName, bundleQty);
 		String searchKeywords = generateSearchKeywords(safeBrand, safeBaseName, safeOriginalName);
 		String finalDetailHtml = buildDetailHtml(assembledName, safeOriginalName, bundleQty, cap, unit, command);
 
@@ -548,13 +549,24 @@ public class Product extends BaseEntity {
 			.replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&#39;");
 	}
 
-	private static String assembleMarketName(String brand, String baseName, BigDecimal capacity,
-		MeasureUnit unit, int bundleCount) {
-		String unitDesc = unit != null && unit != MeasureUnit.UNKNOWN ? unit.getDescription() : "";
-		int capInt = capacity.intValue();
-		return String.format("%s %s, %d%s, %d개", brand, baseName, capInt, unitDesc, bundleCount)
-			.replaceAll(" ,", ",")
-			.trim();
+	/** 마켓 공통 상품명 상한(쿠팡·스마트스토어·11번가 100, 카페24 250). */
+	static final int MARKET_NAME_LIMIT = 100;
+
+	/**
+	 * D-372 상품명 규칙(사용자 확정 2026-11-29): "(N개) 브랜드 기본명" — 묶음이 2개 이상일 때만 앞에 "(N개) ".
+	 * 용량은 넣지 않는다(주성분 함량·갯수는 기본명에 있다). 쉼표를 지우고 공백을 정리한다.
+	 * 100자를 넘으면 (1) "(N개) " → "N개 " (2) "N캡슐" → "N정" 순으로 줄이고, 그래도 넘으면 자르지 않는다
+	 * (마켓 등록 준비 단계가 거부한다). 새 상품 생성·편집 재조합(ProductEditPlanner)·등록 화면 미리보기가 함께 쓴다.
+	 */
+	public static String composeMarketName(String brand, String baseName, int bundleCount) {
+		String body = (Objects.toString(brand, "") + " " + Objects.toString(baseName, ""))
+			.replaceAll("(?<=\\d),(?=\\d{3}(?!\\d))", "").replace(',', ' ').replaceAll("\\s+", " ").trim();
+		String name = bundleCount > 1 ? ("(" + bundleCount + "개) " + body).trim() : body;
+		if (name.length() > MARKET_NAME_LIMIT && bundleCount > 1)
+			name = (bundleCount + "개 " + body).trim();
+		if (name.length() > MARKET_NAME_LIMIT)
+			name = name.replaceAll("(?<=\\d)캡슐", "정");
+		return name;
 	}
 
 	private static String generateTemplateHtml(String name, String originalName, int bundleCount,

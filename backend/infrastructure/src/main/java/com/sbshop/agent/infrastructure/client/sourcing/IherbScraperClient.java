@@ -19,9 +19,13 @@ import java.time.Duration;
 import java.time.LocalDate;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.context.annotation.Primary;
@@ -205,9 +209,14 @@ public class IherbScraperClient implements VendorAwareStockCrawler, ProductInfoC
 		try {
 			JsonNode root = objectMapper.readTree(body);
 
-			String productName = root.path("productName").asText("");
-			String brandName = root.path("brandName").asText("");
-			String englishName = root.path("englishName").asText(productName);
+			// D-372: 현행 응답(2026-11-29 실측)은 productName·englishName 대신 displayName(현지화 이름)을 준다.
+			String displayName = nonBlankText(root.path("displayName"));
+			String legacyName = root.path("productName").asText("");
+			String brandName = koreanBrand(root.path("brandName").asText(""));
+			String productName = displayName != null ? suggestBaseName(displayName, brandName) : legacyName;
+			String englishName = nonBlankText(root.path("englishName"));
+			if (englishName == null)
+				englishName = displayName != null ? displayName : root.path("englishName").asText(legacyName);
 
 			BigDecimal listPrice = BigDecimal.valueOf(root.path("listPriceAmount").asDouble(0));
 			BigDecimal discountPrice = BigDecimal.valueOf(root.path("discountPriceAmount").asDouble(0));
@@ -244,12 +253,20 @@ public class IherbScraperClient implements VendorAwareStockCrawler, ProductInfoC
 
 			BigDecimal capacity = BigDecimal.ZERO;
 			String unit = root.path("unit").asText("");
-			try {
-				String servingSize = root.path("servingSize").asText("");
-				if (!servingSize.isEmpty()) {
-					capacity = new BigDecimal(servingSize.replaceAll("[^0-9.]", ""));
-				}
-			} catch (Exception ignored) {}
+			Matcher quantity = packageQuantity(root.path("packageQuantities").path("metric"));
+			if (quantity == null)
+				quantity = packageQuantity(root.path("packageQuantity"));
+			if (quantity != null) {
+				capacity = new BigDecimal(quantity.group(1).replace(",", ""));
+				unit = quantity.group(2);
+			} else {
+				try {
+					String servingSize = root.path("servingSize").asText("");
+					if (!servingSize.isEmpty()) {
+						capacity = new BigDecimal(servingSize.replaceAll("[^0-9.]", ""));
+					}
+				} catch (Exception ignored) {}
+			}
 
 			return new IherbProductInfo(
 				productName, englishName, brandName,
@@ -260,6 +277,85 @@ public class IherbScraperClient implements VendorAwareStockCrawler, ProductInfoC
 			log.error("아이허브 상품 정보 파싱 실패", e);
 			return null;
 		}
+	}
+
+	// ── D-372 기본명 제안 규칙(사용자 확정 2026-11-29) ──
+	/** 천 단위 쉼표만(뒤에 숫자가 정확히 3자리): "1,000mg" → "1000mg". "3,6,9" 는 공백으로 간다. */
+	private static final Pattern DIGIT_GROUP_COMMA = Pattern.compile("(?<=\\d),(?=\\d{3}(?!\\d))");
+	/** 같은 양의 영미 단위 괄호 표기: "454g(1lb)" → "454g", "473ml(16fl oz)" → "473ml". */
+	private static final Pattern IMPERIAL_IN_PARENTHESES = Pattern.compile(
+		"\\s*\\(\\s*[0-9][0-9.,/]*\\s*(?:fl\\.?\\s*oz|oz|lbs?)\\.?\\s*\\)", Pattern.CASE_INSENSITIVE);
+	/** 영미 단위가 앞이고 한국 단위가 괄호인 꼴: "16fl oz(473ml)" → "473ml", "1lb(454g)" → "454g". */
+	private static final Pattern IMPERIAL_BEFORE_METRIC = Pattern.compile(
+		"(?<![0-9.])[0-9][0-9.,/]*\\s*(?:fl\\.?\\s*oz|oz|lbs?)\\.?\\s*\\(\\s*([0-9][0-9.,]*\\s*(?:kg|mg|ml|g|l))\\s*\\)",
+		Pattern.CASE_INSENSITIVE);
+	/** 캡슐류 제형 단어(긴 것부터). 갯수 앞에 오면 지우고 "N정"을 "N캡슐"로 쓴다. */
+	private static final String CAPSULE_FORMS = "베지 소프트젤|소프트젤|베지 캡슐|베지캡슐|식물성 캡슐|캡슐";
+	/** 타블렛류 제형 단어. 갯수 앞에 오면 지우고 "N정"은 그대로 둔다. */
+	private static final String TABLET_FORMS = "베지 타블렛|타블렛";
+	private static final Pattern CAPSULE_FORM_COUNT = Pattern.compile(
+		"(?<!\\S)(?:" + CAPSULE_FORMS + ")\\s*([0-9]+)\\s*정");
+	private static final Pattern FORM_BEFORE_COUNT = Pattern.compile(
+		"(?<!\\S)(?:" + CAPSULE_FORMS + "|" + TABLET_FORMS + ")\\s*(?=[0-9])");
+	/** 기본명 제안에서 지우는 수식어(단어 단위). 브랜드에는 쓰지 않는다. 늘릴 때는 여기에만 더한다. */
+	static final List<String> BASE_NAME_MODIFIERS = List.of(
+		"순수 성분", "순수", "프리미엄", "오리지널", "고함량", "엑스트라 스트렝스", "일수화물");
+	private static final Pattern MODIFIERS = Pattern.compile(BASE_NAME_MODIFIERS.stream()
+		.sorted(Comparator.comparingInt(String::length).reversed())
+		.map(Pattern::quote)
+		// 바로 뒤에 "맛"이 오면 맛 표기("오리지널 맛")이므로 지우지 않는다.
+		.collect(Collectors.joining("|", "(?<!\\S)(?:", ")(?!\\S)(?!\\s+맛(?!\\S))")));
+	/** 브랜드별 서브 브랜드 — 기본명 맨 앞에 오면 뺀다. */
+	static final Map<String, List<String>> SUB_BRANDS = Map.of("캘리포니아골드뉴트리션", List.of("스포츠"));
+	/** 브랜드 고정 표기 — 영문 이름(소문자) → 표기. 괄호 안 한글이 다르게 와도 이 표기를 쓴다. */
+	static final Map<String, String> FIXED_BRANDS = Map.of("california gold nutrition", "캘리포니아골드뉴트리션");
+	private static final Pattern TRAILING_PARENTHESES = Pattern.compile("\\s*\\([^()]*\\)\\s*$");
+	private static final Pattern BRAND_WITH_KOREAN = Pattern.compile("^.*\\(([^()]*\\p{IsHangul}[^()]*)\\)\\s*$");
+	private static final Pattern PACKAGE_QUANTITY = Pattern.compile("^\\s*([0-9][0-9,]*(?:\\.[0-9]+)?)\\s*(\\S.*?)\\s*$");
+
+	private static String nonBlankText(JsonNode node) {
+		return node.isTextual() && !node.textValue().isBlank() ? node.textValue() : null;
+	}
+
+	/**
+	 * "스포츠, 순수 성분 크레아틴 일수화물, 무맛, 454g(1lb)"(CGN) → "크레아틴 무맛 454g",
+	 * "오메가3 피쉬 오일, 1,000mg, 소프트젤 500정" → "오메가3 피쉬 오일 1000mg 500캡슐". 맛 표기는 남긴다.
+	 */
+	static String suggestBaseName(String displayName, String brand) {
+		String name = DIGIT_GROUP_COMMA.matcher(displayName).replaceAll("").replace(',', ' ').replace('+', ' ');
+		name = IMPERIAL_BEFORE_METRIC.matcher(name).replaceAll("$1");
+		name = IMPERIAL_IN_PARENTHESES.matcher(name).replaceAll("");
+		name = CAPSULE_FORM_COUNT.matcher(name).replaceAll("$1캡슐");
+		name = FORM_BEFORE_COUNT.matcher(name).replaceAll("");
+		name = MODIFIERS.matcher(name).replaceAll(" ");
+		name = name.replaceAll("\\s+", " ").trim();
+		for (String subBrand : SUB_BRANDS.getOrDefault(brand, List.of())) {
+			if (name.startsWith(subBrand + " "))
+				name = name.substring(subBrand.length()).trim();
+		}
+		return name;
+	}
+
+	/**
+	 * "California Gold Nutrition (캘리포니아골드뉴트리션)" → "캘리포니아골드뉴트리션".
+	 * 고정 표기 브랜드는 늘 그 표기, 그 밖에는 괄호 안에 한글이 있을 때만 한글, 없으면 그대로.
+	 */
+	static String koreanBrand(String brandName) {
+		String english = TRAILING_PARENTHESES.matcher(brandName).replaceFirst("").trim();
+		String fixed = FIXED_BRANDS.get(english.toLowerCase(Locale.ROOT));
+		if (fixed != null)
+			return fixed;
+		Matcher matcher = BRAND_WITH_KOREAN.matcher(brandName);
+		return matcher.matches() ? matcher.group(1).trim() : brandName;
+	}
+
+	/** "454 g" → (454, g), "500 개" → (500, 개). 형식이 다르면 null. */
+	private static Matcher packageQuantity(JsonNode node) {
+		String text = nonBlankText(node);
+		if (text == null)
+			return null;
+		Matcher matcher = PACKAGE_QUANTITY.matcher(text);
+		return matcher.matches() ? matcher : null;
 	}
 
 	StockCheckResult parseResponse(String body) {

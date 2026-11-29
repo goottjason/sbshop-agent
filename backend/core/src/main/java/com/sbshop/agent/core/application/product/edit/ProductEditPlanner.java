@@ -8,7 +8,6 @@ import com.sbshop.agent.core.domain.market.MarketRegistration;
 import com.sbshop.agent.core.domain.order.enums.MarketType;
 import com.sbshop.agent.core.domain.product.Product;
 import com.sbshop.agent.core.domain.product.dto.ProductUpdateCommand;
-import com.sbshop.agent.core.domain.product.enums.MeasureUnit;
 import com.sbshop.agent.core.domain.product.service.SalePriceRounding;
 import java.math.BigDecimal;
 import java.security.MessageDigest;
@@ -35,8 +34,8 @@ public class ProductEditPlanner {
 		List<Price> prices, List<String> reasons, List<String> notices) {
 	}
 
-	private static final Set<String> NAME_INPUTS = Set.of("brand", "baseName", "capacity", "measureUnit",
-		"bundleQuantity");
+	// D-372: 용량·단위는 상품명에 들어가지 않으므로 상품명 재조합을 일으키지 않는다.
+	private static final Set<String> NAME_INPUTS = Set.of("brand", "baseName", "bundleQuantity");
 	private static final List<MarketType> DIRECT = List.of(MarketType.COUPANG, MarketType.SMART_STORE,
 		MarketType.ELEVEN_STREET, MarketType.CAFE24);
 
@@ -281,16 +280,13 @@ public class ProductEditPlanner {
 			+ result.reason() + ")";
 	}
 
+	/** D-372: 새 상품 생성과 같은 규칙(Product.composeMarketName). 용량은 이름에 들어가지 않는다. */
 	private static String composeName(Product p) {
-		var spec = p.getProductSpec();
 		var logistics = p.getLogisticsInfo();
-		if (p.getBaseName() == null || p.getBaseName().isBlank() || spec == null || spec.getCapacity() == null
+		if (p.getBaseName() == null || p.getBaseName().isBlank()
 			|| logistics == null || logistics.getBundleQuantity() == null)
-			throw new IllegalArgumentException("상품명 조합에 필요한 기본명·용량·묶음수량을 확인하세요.");
-		String unit = spec.getMeasureUnit() == null || spec.getMeasureUnit() == MeasureUnit.UNKNOWN ? ""
-			: spec.getMeasureUnit().getDescription();
-		return String.format("%s %s, %s%s, %d개", Objects.toString(p.getBrand(), ""), p.getBaseName(),
-			text(spec.getCapacity()), unit, logistics.getBundleQuantity()).trim();
+			throw new IllegalArgumentException("상품명 조합에 필요한 기본명·묶음수량을 확인하세요.");
+		return Product.composeMarketName(p.getBrand(), p.getBaseName(), logistics.getBundleQuantity());
 	}
 
 	private static String text(BigDecimal value) {

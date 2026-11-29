@@ -343,7 +343,8 @@ class ProductEditServiceIntegrationTest {
 		assertThat(review.items().getFirst().changes()).anySatisfy(change -> {
 			assertThat(change.field()).isEqualTo("name");
 			assertThat(change.derived()).isTrue();
-			assertThat(change.after()).contains("새 브랜드", "25.5밀리리터", "3개");
+			// D-372: 상품명은 '(N개) 브랜드 기본명'(N이 2 이상일 때만 앞 표시)이다. 용량·단위는 이름에 들어가지 않는다.
+			assertThat(change.after()).isEqualTo("(3개) 새 브랜드 기본명").doesNotContain("밀리리터", "25.5");
 		});
 		assertThat(edits.commit(review.reviewId(), "admin").items().getFirst().state()).isEqualTo("SAVED");
 		assertThat(products.findById(product.getId()).orElseThrow().getSalePrice())
@@ -743,15 +744,55 @@ class ProductEditServiceIntegrationTest {
 	}
 
 	@Test
-	void fractionalCapacityIsPreservedInDerivedNameAndHistory() {
+	@DisplayName("D-372: 용량만 바꾸면 소수 용량은 그대로 저장하고 상품명 변경은 만들지 않는다")
+	void capacityOnlyEditKeepsFractionAndDoesNotRename() {
 		Product p = create();
 		var review = edits.previewNumeric(request(List.of(p), ProductNumericField.CAPACITY, "10.5"), "admin");
-		assertThat(review.items().getFirst().changes()).anySatisfy(c -> {
+		assertThat(review.items().getFirst().changes()).extracting(ProductEditPlanner.Change::field)
+			.containsExactly("capacity");
+		assertThat(review.items().getFirst().changes().getFirst().after()).isEqualTo("10.5");
+		assertThat(edits.commit(review.reviewId(), "admin").items().getFirst().state()).isEqualTo("SAVED");
+		assertThat(products.findById(p.getId()).orElseThrow().getProductName()).isEqualTo(p.getProductName());
+	}
+
+	@Test
+	@DisplayName("D-372: 옛 형식 이름('…, 25그램, 3개')의 상품도 용량·단위만 바꾸면 이름을 다시 조합하지 않는다")
+	void capacityOrUnitOnlyEditDoesNotRecomposeLegacyFormatName() {
+		Product p = create();
+		p.update(ProductUpdateCommand.builder().name("브랜드 기본명, 25그램, 3개").build());
+		var plan = planner.plan(p, mapper.createObjectNode().put("capacity", "10.5").put("measureUnit", "ML"),
+			List.of());
+		assertThat(plan.state()).isEqualTo(ProductEditPlanner.State.READY);
+		assertThat(plan.changes()).extracting(ProductEditPlanner.Change::field)
+			.containsExactlyInAnyOrder("capacity", "measureUnit");
+	}
+
+	@Test
+	@DisplayName("D-372: 상품명 조합은 용량이 비어 있어도 된다 — 기본명·묶음만 요구한다")
+	void nameCompositionDoesNotRequireCapacity() {
+		Product p = create();
+		org.springframework.test.util.ReflectionTestUtils.setField(p, "productSpec",
+			com.sbshop.agent.core.domain.product.vo.ProductSpec.builder().measureUnit(MeasureUnit.G).build());
+		var plan = planner.plan(p, mapper.createObjectNode().put("brand", "새 브랜드"), List.of());
+		assertThat(plan.reasons()).isEmpty();
+		assertThat(plan.changes()).anySatisfy(c -> {
 			assertThat(c.field()).isEqualTo("name");
-			assertThat(c.after()).contains("10.5");
+			assertThat(c.after()).isEqualTo("(3개) 새 브랜드 기본명");
 			assertThat(c.derived()).isTrue();
 		});
-		assertThat(edits.commit(review.reviewId(), "admin").items().getFirst().state()).isEqualTo("SAVED");
+	}
+
+	@Test
+	@DisplayName("D-372: 편집 재조합도 묶음 1개는 붙이지 않고 쉼표를 지운다")
+	void recomposedNameOmitsSingleBundleAndRemovesCommas() {
+		Product p = create();
+		var plan = planner.plan(p, mapper.createObjectNode().put("baseName", "오메가3 피쉬 오일, 1,000mg, 500정")
+			.put("bundleQuantity", 1), List.of());
+		assertThat(plan.reasons()).isEmpty();
+		assertThat(plan.changes()).anySatisfy(c -> {
+			assertThat(c.field()).isEqualTo("name");
+			assertThat(c.after()).isEqualTo("브랜드 오메가3 피쉬 오일 1000mg 500정");
+		});
 	}
 
 	@Test

@@ -1,6 +1,7 @@
 package com.sbshop.agent.api.dto.product;
 
 import com.sbshop.agent.core.application.sourcing.dto.ScrapedProductDto;
+import com.sbshop.agent.core.domain.product.Product;
 import java.math.BigDecimal;
 import java.util.List;
 
@@ -26,11 +27,8 @@ public record ProductSourcingResponse(
 	public static ProductSourcingResponse from(ScrapedProductDto dto) {
 		String preview = "";
 		if (dto.brand() != null && dto.baseName() != null) {
-			String unitDesc = dto.unit() != null ? dto.unit() : "";
-			BigDecimal cap = dto.capacity() != null ? dto.capacity() : BigDecimal.ONE;
-			preview = String.format("%s %s, %d%s, %d개",
-				dto.brand(), dto.baseName(), cap.intValue(), unitDesc,
-				1);
+			// D-372: 미리보기 = 실제 생성 이름(등록 화면 기본 묶음 1개).
+			preview = Product.composeMarketName(dto.brand(), dto.baseName(), 1);
 		}
 		return new ProductSourcingResponse(
 			dto.sourceUrl(), dto.baseName(), dto.originalName(), dto.brand(),

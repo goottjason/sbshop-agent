@@ -35,10 +35,15 @@ public record ScrapedProductDto(
 			return MeasureUnit.TABLET;
 		if (lower.contains("ml"))
 			return MeasureUnit.ML;
+		// D-372: 아이허브 packageQuantities.metric 은 "454 g"·"2.27 kg", packageQuantity 는 "500 개" 꼴이다.
+		if (lower.contains("kg"))
+			return MeasureUnit.KG;
 		if (lower.contains("g"))
 			return MeasureUnit.G;
 		if (lower.contains("oz"))
 			return MeasureUnit.OZ;
+		if (lower.contains("개"))
+			return MeasureUnit.EA;
 		return MeasureUnit.UNKNOWN;
 	}
 }

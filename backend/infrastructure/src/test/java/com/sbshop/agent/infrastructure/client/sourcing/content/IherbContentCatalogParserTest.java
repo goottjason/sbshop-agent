@@ -101,7 +101,7 @@ class IherbContentCatalogParserTest {
 	}
 
 	@Test
-	void actualContentRouteUsesTheVerifiedParserAndLeavesLegacyNameMappingUnchanged() throws Exception {
+	void actualContentRouteUsesTheVerifiedParserAndRegistrationRouteUsesCleanedDisplayName() throws Exception {
 		var client = new IherbScraperClient(mapper);
 		var http = mock(HttpClient.class);
 		HttpResponse<String> response = mock(HttpResponse.class);
@@ -110,7 +110,8 @@ class IherbContentCatalogParserTest {
 		when(response.body()).thenReturn(fixture().toString());
 		when(http.send(any(HttpRequest.class), any(HttpResponse.BodyHandler.class))).thenReturn(response);
 		assertThat(client.crawlProductContentAsDto(SOURCE).baseName()).isEqualTo("S.A.T.®, 60정");
-		assertThat(client.crawlProductInfoAsDto(SOURCE).baseName()).isEmpty();
+		// D-372: 등록 경로도 productName 이 없는 현행 응답에서 displayName 을 정리해 기본명으로 쓴다.
+		assertThat(client.crawlProductInfoAsDto(SOURCE).baseName()).isEqualTo("S.A.T.® 60정");
 		verify(http, times(2)).send(
 			argThat(request -> request.uri().toString().equals("https://catalog.app.iherb.com/product/18566")),
 			any(HttpResponse.BodyHandler.class));
